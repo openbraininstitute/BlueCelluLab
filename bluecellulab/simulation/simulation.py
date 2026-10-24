@@ -154,7 +154,7 @@ class Simulation:
                 neuron.h.t = forward_skip_value
 
         try:
-            if self.pc is not None:
+            if self.pc is not None and hasattr(self.pc, "psolve"):
                 # Parallel run: psolve drives the MPI-aware stepper which
                 # performs the source_var/target_var transfers (gap
                 # junctions, continuous connections) and spike exchange.

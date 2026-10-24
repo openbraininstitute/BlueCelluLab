@@ -17,31 +17,31 @@ and ``Connection.finalize_gap_junctions``):
 - conductance comes from the ``conductance`` edge property (neurodamus maps
   it to ``weight``) and is assigned to the mechanism's ``g``/``weight``/
   ``conductance`` RANGE variable, whichever it defines.
-- under MPI, ``pc.target_var`` subscribes the junction's peer-voltage
-  variable to the ``efferent_junction_id`` broadcast and ``pc.source_var``
-  exports the target's voltage under ``afferent_junction_id`` — junction
-  ids come from the edge properties when present, and are synthesized per
-  unordered cell pair otherwise. Transfer targets must be ``RANGE``
-  variables (NEURON cannot transfer into a ``POINTER``): mechanisms that
-  expose the peer voltage only as a ``POINTER`` (serial ``setpointer``
-  style) are wired via a ``RANGE vgap`` transfer variable + ``use_vgap``
-  selector switch when those members exist (neurodamus ``Gap``
-  convention). Single-rank wiring binds the pointer directly with
-  ``neuron.h.setpointer`` (``pc.source_var`` under multiple ids on the
-  same ``_ref_v`` is fragile in NEURON).
+- ``pc.target_var`` subscribes the junction's peer-voltage variable to
+  the ``efferent_junction_id`` broadcast and ``pc.source_var`` exports
+  the target's voltage under ``afferent_junction_id`` — junction ids
+  come from the edge properties when present, and are synthesized per
+  unordered cell pair otherwise. As neurodamus, RANGE-capable
+  mechanisms use transfers at any rank count (a one-rank
+  ``ParallelContext`` in serial); ``setpointer`` remains only as the
+  serial fallback for POINTER-only mechanisms, which are rejected under
+  MPI since NEURON cannot transfer into a ``POINTER``. Dual-mode
+  mechanisms (``POINTER vpre`` + ``RANGE vgap``/``use_vgap``) keep the
+  pointer bound to a local voltage as a safety net.
 - ``continuous_connections`` reuse the same pointer-transfer path for
-  graded chemical synapses (directional source -> target), a BlueCelluLab
-  extension with no neurodamus counterpart. Under MPI each source cell
-  exports its soma voltage once per population under a broadcast id of
-  ``1e9 + global_gid`` (kept clear of the junction-id space).
+  graded chemical synapses (directional source -> target), a
+  BlueCelluLab extension with no neurodamus counterpart. Each source
+  cell exports its soma voltage once per population under a broadcast
+  id of ``1e9 + global_gid`` (kept clear of the junction-id space).
 
 The mod mechanism for each block must define:
+
 - a peer-voltage variable named per ``GapJunctionConfig.pointer_name``
-  (default ``vgap``) — a ``POINTER`` for serial ``setpointer`` wiring, or
-  a ``RANGE`` variable for MPI ``target_var`` wiring (dual-mode mechs
-  provide both: ``POINTER vpre`` + ``RANGE vgap``/``use_vgap``),
-- a ``RANGE`` conductance variable (``g``, ``weight`` or ``conductance``)
-  settable from the edge ``conductance`` column.
+  (default ``vgap``) — a ``RANGE`` variable for ``target_var`` wiring,
+  or a ``POINTER`` for serial-only ``setpointer`` wiring (dual-mode
+  mechs provide both: ``POINTER vpre`` + ``RANGE vgap``/``use_vgap``),
+- a ``RANGE`` conductance variable (``g``, ``weight`` or
+  ``conductance``) settable from the edge ``conductance`` column.
 """
 from __future__ import annotations
 
