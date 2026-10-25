@@ -54,6 +54,7 @@ from bluecellulab.circuit.config.gap_junctions import (
     ContinuousConnectionConfig,
     GapJunctionConfig,
 )
+from bluecellulab.circuit.node_id import CellId
 from bluecellulab.exceptions import BluecellulabError
 
 if TYPE_CHECKING:
@@ -79,10 +80,14 @@ class _PointerConnectionManager:
 
     # ---- helpers ---------------------------------------------------------
 
-    def _resolve_node_set(self, node_set_name: str) -> set[int]:
-        """Resolve a node-set name to the set of node-ids contained in it.
+    def _resolve_node_set(self, node_set_name: str) -> set[CellId]:
+        """Resolve a node-set name to the set of CellIds contained in it.
 
         Returns an empty set for "All" — interpreted as no filter.
+        Entries may be a single dict or a list of dicts (union). A dict
+        with a ``population`` key scopes its ids to that population; a
+        dict without one applies the ids to every node population in the
+        circuit.
         """
         if node_set_name in (None, "All", "all"):
             return set()
@@ -90,21 +95,45 @@ class _PointerConnectionManager:
         entry = node_sets.get(node_set_name)
         if entry is None:
             raise ValueError(f"Unknown node_set '{node_set_name}'.")
-        ids = entry.get("node_id") or entry.get("node_ids") or []
-        return set(int(x) for x in ids)
+        entries = entry if isinstance(entry, list) else [entry]
+        all_populations = list(self._sim.circuit_access._circuit.nodes.keys())
+        out: set[CellId] = set()
+
+        def expand(e, seen: frozenset = frozenset()):
+            """Resolve one node-set element into out (set of CellIds)."""
+            if isinstance(e, str):
+                # reference to another named set
+                if e in seen or e not in node_sets:
+                    return
+                sub = node_sets[e]
+                for s in (sub if isinstance(sub, list) else [sub]):
+                    expand(s, seen | {e})
+                return
+            if not isinstance(e, dict):
+                return
+            ids = e.get("node_id") or e.get("node_ids") or []
+            pops = ([e["population"]] if e.get("population") is not None
+                    else all_populations)
+            for pop in pops:
+                out.update(CellId(str(pop), int(i)) for i in ids)
+
+        for e in entries:
+            expand(e)
+        return out
 
     def _iter_edges(
         self,
         edge_population: str,
-        src_filter: set[int],
-        tgt_filter: set[int],
+        src_filter: set[CellId],
+        tgt_filter: set[CellId],
     ):
-        """Yield (src_node_id, tgt_node_id, edge_index, props) for matching
+        """Yield (src CellId, tgt CellId, edge_index, props) for matching
         edges.
 
         Uses bluepysnap to access edges; reads conductance &
         afferent_section_id/pos when present. Filters by node-set
-        membership.
+        membership. CellIds carry the edge population's source/target
+        population names so multi-population circuits stay unambiguous.
         """
         access = self._sim.circuit_access
         edges = access._circuit.edges  # internal bluepysnap circuit
@@ -114,6 +143,8 @@ class _PointerConnectionManager:
                 f"Available: {list(edges.keys())}"
             )
         epop = edges[edge_population]
+        src_pop = str(epop.source.name)
+        tgt_pop = str(epop.target.name)
 
         # Bluepysnap: epop.size, epop.get(properties=...)
         n = epop.size
@@ -135,8 +166,8 @@ class _PointerConnectionManager:
         df = df.rename(columns={"@source_node": "source_node",
                                 "@target_node": "target_node"})
         for idx, row in enumerate(df.itertuples(index=False)):
-            src = int(row.source_node)
-            tgt = int(row.target_node)
+            src = CellId(src_pop, int(row.source_node))
+            tgt = CellId(tgt_pop, int(row.target_node))
             if src_filter and src not in src_filter:
                 continue
             if tgt_filter and tgt not in tgt_filter:
@@ -175,15 +206,17 @@ class _PointerConnectionManager:
         return section, pos
 
     def _local_and_instantiated_node_ids(self) -> tuple[dict, set]:
-        """(local node-id -> Cell, ids instantiated on any rank).
+        """(local CellId -> Cell, CellIds instantiated on any rank).
 
         Under MPI the global set is the gathered
         ``_instantiated_cells_mpi``; serially it equals the local set.
+        Keys are full ``CellId``s so populations sharing node-id values
+        (e.g. a muscle population) do not alias.
         """
-        local_node_ids = {cid.id: cell for cid, cell in self._sim.cells.items()}
+        local_node_ids = {cid: cell for cid, cell in self._sim.cells.items()}
         instantiated = getattr(self._sim, "_instantiated_cells_mpi", None)
         all_node_ids = (
-            {cid.id for cid in instantiated}
+            set(instantiated)
             if instantiated is not None
             else set(local_node_ids)
         )
@@ -236,9 +269,9 @@ class GapJunctionManager(_PointerConnectionManager):
 
     def add_block(self, cfg: GapJunctionConfig) -> int:
         n_added = 0
-        # (min,max) node pair -> base junction id, used only when the edge
+        # (min,max) cell pair -> base junction id, used only when the edge
         # file does not carry afferent/efferent_junction_id columns.
-        synthesized_pair_ids: dict[tuple[int, int], int] = {}
+        synthesized_pair_ids: dict[tuple[CellId, CellId], int] = {}
 
         local_node_ids, all_node_ids = self._local_and_instantiated_node_ids()
 
@@ -269,8 +302,8 @@ class GapJunctionManager(_PointerConnectionManager):
 
     @staticmethod
     def _junction_ids(
-        src: int, tgt: int, props: dict,
-        synthesized_pair_ids: dict[tuple[int, int], int],
+        src: CellId, tgt: CellId, props: dict,
+        synthesized_pair_ids: dict[tuple[CellId, CellId], int],
     ) -> tuple[int, int]:
         """Return (efferent_junction_id, afferent_junction_id) for an edge.
 
@@ -281,7 +314,7 @@ class GapJunctionManager(_PointerConnectionManager):
         target broadcasts (subscribed by the reciprocal edge's mech).
 
         Without them, ids are synthesized per unordered cell pair: the
-        lower node id broadcasts under ``2*pair_idx``, the higher under
+        lower ``CellId`` broadcasts under ``2*pair_idx``, the higher under
         ``2*pair_idx + 1`` — reciprocal edges cross-match automatically.
         Only the MPI path consumes these; serial wiring uses setpointer.
         """
@@ -415,13 +448,21 @@ class GapJunctionManager(_PointerConnectionManager):
 class ContinuousConnectionManager(_PointerConnectionManager):
     """Adds continuous (graded) chemical-synapse connections for one block."""
 
+    def __init__(self, sim: Any):
+        super().__init__(sim)
+        # Shared across add_block() calls: a cell's soma-v broadcast id is
+        # a pure function of the cell, so multiple continuous-connection
+        # blocks (NMJ + neuron-neuron) must reuse the one registration —
+        # NEURON rejects duplicate source_var sgids.
+        self._broadcasted_srcs: set[CellId] = set()
+
     def add_block(self, cfg: ContinuousConnectionConfig) -> int:
         src_filter = self._resolve_node_set(cfg.source)
         tgt_filter = self._resolve_node_set(cfg.target)
         n_added = 0
 
         local_node_ids, all_node_ids = self._local_and_instantiated_node_ids()
-        broadcasted_srcs: set[int] = set()
+        broadcasted_srcs = self._broadcasted_srcs
 
         for src, tgt, idx, props in self._iter_edges(
             cfg.edge_population, src_filter, tgt_filter
@@ -495,17 +536,15 @@ class ContinuousConnectionManager(_PointerConnectionManager):
         )
         return n_added
 
-    def _broadcast_id(self, src: int, cfg: ContinuousConnectionConfig) -> int:
+    def _broadcast_id(self, src: CellId, cfg: ContinuousConnectionConfig) -> int:
         """Broadcast id under which cell ``src`` exports its voltage.
 
         One id per source cell, offset far above the junction-id space.
         Uses the global gid namespace so multi-population circuits stay
         collision-free.
         """
-        pop = self._sim.circuit_access._circuit.edges[
-            cfg.edge_population
-        ].source.name
-        return self._MPI_TRANSFER_BASE + self._sim.global_gid(pop, src)
+        return self._MPI_TRANSFER_BASE + self._sim.global_gid(
+            src.population_name, src.id)
 
     def _build_pointer_mech(self, cfg: ContinuousConnectionConfig, section,
                             x: float, conductance: float):
