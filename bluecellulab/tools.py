@@ -633,8 +633,10 @@ def compute_memodel_properties_from_template(
     inputs.
 
     Instantiates ``Cell`` only inside an isolated process; callers need not build a cell.
-    Unlike ``compute_memodel_properties(cell)``, there is no parent-process Cell copied into the worker by fork.
-    For cvode models that can change rheobase/Rin slightly (this path is typically more accurate).
+    For cvode models, results can differ from ``compute_memodel_properties(cell)``, mainly
+    because steady-state voltage is averaged over the few irregular cvode samples in the
+    measurement window (to be fixed separately); otherwise deterministic results agree
+    to within solver tolerance.
     StochKv/StochKv3 noise is seeded with fixed gid 0, not with whatever ``Cell.last_id`` would assign after earlier Cell constructions.
     Search holding uses ``emodel_properties.holding_current``.
     Returned ``holding_current`` is the worker cell's ``hypamp`` (or 0.0 when the template has no ``getHypAmp()``).

@@ -307,13 +307,7 @@ class TestOnSonataCell:
         assert rin == pytest.approx(334.14, abs=0.1)
 
     def test_compute_memodel_properties_from_template(self):
-        """from_template alone in worker (no parent Cell / gid 0).
-
-        Expected to differ from ``test_compute_memodel_properties`` on this cvode
-        cell: the cell API forks after building a parent Cell, so the worker still
-        has that unused ghost cell and cvode's step sizes change. from_template has
-        no ghost cell and is the more accurate path.
-        """
+        """from_template builds only the measured cell (gid 0) in the worker."""
         resp_dict = compute_memodel_properties_from_template(
             template_path=self.template_name,
             morphology_path=self.morphology_path,
@@ -324,9 +318,6 @@ class TestOnSonataCell:
         assert resp_dict["holding_current"] == pytest.approx(-0.11)
         assert resp_dict["rheobase"] == pytest.approx(0.13918982460425472)
         assert resp_dict["rin"] == pytest.approx(334.1862365049614)
-        # Ghost-cell path golden from test_compute_memodel_properties (same template).
-        assert resp_dict["rheobase"] != pytest.approx(0.13921147797816324)
-        assert resp_dict["rin"] != pytest.approx(334.1378411934045)
 
     def test_compute_memodel_properties_v2(self):
         """Unit test compute_memodel_properties_v2."""
@@ -547,13 +538,13 @@ def test_compute_memodel_properties_from_template_pins_cell_id_zero():
 
 @pytest.mark.v6
 def test_compute_memodel_properties_from_template_bluepyopt_hippocampus():
-    """Hippocampus: from_template and cell API differ; both locked.
+    """Hippocampus (bluepyopt, cvode): goldens for both APIs.
 
-    Expected: different rheobase/Rin. Reason: ``compute_memodel_properties(cell)``
-    forks after the parent Cell exists, so the worker integrates an unused ghost
-    cell and cvode picks different steps. ``from_template`` builds only the measured
-    cell in the worker (more accurate for cvode). Callers switching to from_template
-    will see changed calibration values; that is intentional.
+    The two APIs currently differ here because steady-state voltage is averaged
+    over only a few irregular cvode samples in the measurement window, so small
+    changes in cvode step placement move the result. That is a measurement
+    artifact (to be fixed separately), not intended behaviour. Tolerance is
+    loosened because cvode results vary slightly across platforms.
     """
     emodel_properties = EmodelProperties(
         threshold_current=0.1, holding_current=-0.05, AIS_scaler=1.0
@@ -572,15 +563,13 @@ def test_compute_memodel_properties_from_template_bluepyopt_hippocampus():
     # from_template first so the parent process has no Cell before that fork.
     from_template = compute_memodel_properties_from_template(**kw)
     assert from_template["holding_current"] == pytest.approx(0.0)
-    assert from_template["rheobase"] == pytest.approx(0.034891986455173184)
-    assert from_template["rin"] == pytest.approx(1432.9937925617862)
+    assert from_template["rheobase"] == pytest.approx(0.034891986455173184, rel=1e-4)
+    assert from_template["rin"] == pytest.approx(1432.9937925617862, rel=1e-4)
 
     existing = compute_memodel_properties(Cell(**kw))
     assert existing["holding_current"] == pytest.approx(0.0)
-    assert existing["rheobase"] == pytest.approx(0.03396649209097065)
-    assert existing["rin"] == pytest.approx(1472.0389690669485)
-    assert from_template["rheobase"] != pytest.approx(existing["rheobase"])
-    assert from_template["rin"] != pytest.approx(existing["rin"])
+    assert existing["rheobase"] == pytest.approx(0.03396649209097065, rel=1e-4)
+    assert existing["rin"] == pytest.approx(1472.0389690669485, rel=1e-4)
 
 
 def _cadpyr_memodel_kwargs():
@@ -602,9 +591,9 @@ def _cadpyr_memodel_kwargs():
 
 
 def _probe_worker_setup(extra_cell: bool, gid: int):
-    """Review repro: alone ID 0/1 vs unused ghost cell + ID 1 in the worker."""
+    """Worker setups: measured cell alone (gid 0/1), or after an unused extra Cell (gid 1)."""
     kw = _cadpyr_memodel_kwargs()
-    # Keep a reference so the ghost is not GC'd during the probe (cvode sees it).
+    # Keep a reference so the extra cell stays in the NEURON topology during the probe.
     ghost = None
     if extra_cell:
         ghost = bluecellulab.Cell(**kw, cell_id=CellId("", 0))
@@ -631,9 +620,8 @@ def test_probe_worker_setup_covered_in_process():
 def test_probe_worker_setups_match_from_template_and_cell_api():
     """Alone-in-worker matches from_template; ghost+ID1 matches compute_memodel_properties.
 
-    Expected: alone != ghost. Reason: an unused sibling Cell in the NEURON topology
-    changes cvode step sizes; from_template avoids that and is more accurate.
-    Must not create a parent Cell before these forks (inherited state would pollute
+    The cell API's worker inherits the caller's Cell through fork; the extra-cell
+    setup reproduces that. Must not create a parent Cell before these forks (inherited state would pollute
     every worker). Public APIs run after the matrix.
     """
     set_neuron_globals(temperature=34.0, v_init=-80.0)
@@ -649,10 +637,8 @@ def test_probe_worker_setups_match_from_template_and_cell_api():
     assert alone0 == alone1
     assert alone0[0] == pytest.approx(0.13918982460553736)
     assert alone0[1] == pytest.approx(334.1862365025271)
-    # Unused ghost cell changes the variable-step solution (expected divergence).
     assert ghost1[0] == pytest.approx(0.13921147797816324)
     assert ghost1[1] == pytest.approx(334.1378411934045)
-    assert alone0 != ghost1
 
     kw = _cadpyr_memodel_kwargs()
     from_template = compute_memodel_properties_from_template(**kw)
