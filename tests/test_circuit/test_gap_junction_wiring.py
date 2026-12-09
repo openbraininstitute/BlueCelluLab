@@ -257,16 +257,15 @@ def test_continuous_connections_wired_on_chemical_population(gj_circuit):
     )
     c2 = sim.cells[CellId("hippocampus_neurons", 2)]
     # The chemical population carries three 9 -> 2 edges; dual-mode
-    # mechs transfer via vgap (serial, neurodamus-style).
+    # mechs transfer via vgap (serial, neurodamus-style). Their serial
+    # POINTER is bound to the presynaptic release site (see
+    # test_continuous_connections_read_presynaptic_efferent_site).
     assert sim.pc is not None
     assert len(c2.continuous_synapses) == 3
     for syn in c2.continuous_synapses:
         assert syn.use_vgap == 1
         assert syn.vgap == pytest.approx(
             sim.circuit_access.config.v_init)
-        assert syn.vpre == pytest.approx(
-            sim.cells[CellId("hippocampus_neurons", 9)].soma(0.5).v
-        )
 
 
 def test_junction_id_synthesis_without_columns():
@@ -282,3 +281,61 @@ def test_junction_id_synthesis_without_columns():
     # Columns present -> used verbatim.
     props = {"efferent_junction_id": 42, "afferent_junction_id": 7}
     assert GapJunctionManager._junction_ids(5, 9, props, {}) == (42, 7)
+
+
+def test_continuous_connections_read_presynaptic_efferent_site(gj_circuit):
+    """Graded synapses read the presynaptic voltage at the edge's
+    efferent_section_id/pos (the release site), not at the source soma."""
+    sim_cfg = _write_sim_config(
+        gj_circuit,
+        {
+            "continuous_connections": [
+                {
+                    "name": "graded_chem",
+                    "edge_population": CHEMICAL_POP,
+                    "mod": "gapdual",
+                    "pointer_name": "vpre",
+                }
+            ]
+        },
+    )
+    sim = CircuitSimulation(str(sim_cfg))
+    sim.instantiate_gids(
+        [CellId("hippocampus_neurons", 9), CellId("hippocampus_neurons", 2)],
+        add_synapses=False,
+        add_stimuli=False,
+    )
+    src = sim.cells[CellId("hippocampus_neurons", 9)]
+    c2 = sim.cells[CellId("hippocampus_neurons", 2)]
+
+    # Tag every section of the source cell with its own voltage.
+    src._init_psections()
+    for sec_id, psec in src.psections.items():
+        for seg in psec.hsection:
+            seg.v = -100.0 + sec_id
+    # The three 9 -> 2 edges release at efferent sections 1, 14 and 16.
+    edges = sim.circuit_access._circuit.edges[CHEMICAL_POP]
+    ids = edges.pair_edges(9, 2)
+    sec_ids = sorted(int(s) for s in edges.get(ids, ["efferent_section_id"])[
+        "efferent_section_id"])
+    assert sec_ids == [1, 14, 16]
+    # Sites on sections the instantiated cell no longer has (this test
+    # cell's axon is replaced by a stub) fall back to the soma (id 0).
+    expected = sorted(s if s in src.psections else 0 for s in sec_ids)
+    assert 1 in src.psections and expected != [0, 0, 0]
+    seen = sorted(round(syn.vpre + 100.0) for syn in c2.continuous_synapses)
+    assert seen == expected
+
+
+def test_continuous_source_site_falls_back_to_soma():
+    """Without efferent columns the source soma is the presynaptic site."""
+    from bluecellulab.circuit.gap_junction_manager import (
+        ContinuousConnectionManager,
+    )
+
+    cid = CellId("pop", 3)
+    site = ContinuousConnectionManager._source_site(cid, {})
+    assert site == (cid, None, None)
+    site = ContinuousConnectionManager._source_site(
+        cid, {"efferent_section_id": 4, "efferent_section_pos": 0.25})
+    assert site == (cid, 4, 0.25)

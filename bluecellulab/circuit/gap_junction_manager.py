@@ -151,6 +151,14 @@ class _PointerConnectionManager:
         if n == 0:
             return
 
+        # neurodamus reads `conductance` as a mandatory field (SONATA:
+        # mandatory for electrical edges); never invent a default.
+        if "conductance" not in epop.property_names:
+            raise BluecellulabError(
+                f"Edge population '{edge_population}' has no 'conductance' "
+                "property (nS), required for gap junctions and continuous "
+                "connections."
+            )
         wanted_props = []
         for p in ("conductance", "afferent_section_id", "afferent_section_pos",
                   "efferent_section_id", "efferent_section_pos",
@@ -286,7 +294,7 @@ class GapJunctionManager(_PointerConnectionManager):
             if tgt not in local_node_ids or src not in all_node_ids:
                 continue
 
-            conductance = float(props.get("conductance", 1.0)) * cfg.weight_factor
+            conductance = float(props["conductance"]) * cfg.weight_factor
             eff_id, aff_id = self._junction_ids(src, tgt, props, synthesized_pair_ids)
             n_added += self._wire_gap_edge(
                 cfg, src, tgt, conductance, eff_id, aff_id, props, local_node_ids,
@@ -367,6 +375,10 @@ class GapJunctionManager(_PointerConnectionManager):
 
         tgt_cell.gap_junctions = getattr(tgt_cell, "gap_junctions", [])
         tgt_cell.gap_junctions.append(gj)
+        # Parallel list: source cell of each junction (user corrections act
+        # on the target population's own junctions only, as neurodamus).
+        tgt_cell.gap_junction_sources = getattr(tgt_cell, "gap_junction_sources", [])
+        tgt_cell.gap_junction_sources.append(src)
         return 1
 
     def _build_pointer_mech(self, cfg: GapJunctionConfig, section, x: float,
@@ -446,15 +458,58 @@ class GapJunctionManager(_PointerConnectionManager):
 
 
 class ContinuousConnectionManager(_PointerConnectionManager):
-    """Adds continuous (graded) chemical-synapse connections for one block."""
+    """Adds continuous (graded) chemical-synapse connections for one block.
+
+    The postsynaptic mechanism reads the presynaptic voltage at the edge's
+    ``efferent_section_id``/``efferent_section_pos`` (the release site)
+    when the edge file has them, else at the source soma.
+    """
+
+    #: Base of the transfer-id space for per-site presynaptic voltages
+    #: (efferent locations). Soma broadcasts use ``_MPI_TRANSFER_BASE +
+    #: global gid``; site ids start above that range.
+    _SITE_TRANSFER_BASE = 1_500_000_000
 
     def __init__(self, sim: Any):
         super().__init__(sim)
-        # Shared across add_block() calls: a cell's soma-v broadcast id is
-        # a pure function of the cell, so multiple continuous-connection
-        # blocks (NMJ + neuron-neuron) must reuse the one registration —
-        # NEURON rejects duplicate source_var sgids.
-        self._broadcasted_srcs: set[CellId] = set()
+        # Shared across add_block() calls: a site's broadcast id is a pure
+        # function of the site, so blocks sharing a presynaptic site (e.g.
+        # excitatory + inhibitory populations) must reuse the one
+        # registration — NEURON rejects duplicate source_var sgids.
+        self._broadcasted_sites: set = set()
+        # Presynaptic site (cell, efferent section, position) -> transfer
+        # id. Ids are handed out in edge-file order, which every rank walks
+        # identically, so source and target ranks agree without messaging.
+        self._site_ids: dict = {}
+
+    @staticmethod
+    def _source_site(src: CellId, props: dict):
+        """Presynaptic voltage site of an edge, as a hashable key.
+
+        Edges carrying ``efferent_section_id``/``efferent_section_pos``
+        read the presynaptic voltage there (the release site), as BAAIWorm
+        and other graded-synapse models do. Without them the source soma
+        is used.
+        """
+        if "efferent_section_id" in props and "efferent_section_pos" in props:
+            return (src, int(props["efferent_section_id"]),
+                    round(float(props["efferent_section_pos"]), 6))
+        return (src, None, None)
+
+    def _site_id(self, site, cfg: ContinuousConnectionConfig) -> int:
+        src, sec_id, _ = site
+        if sec_id is None:
+            return self._broadcast_id(src, cfg)
+        if site not in self._site_ids:
+            self._site_ids[site] = self._SITE_TRANSFER_BASE + len(self._site_ids)
+        return self._site_ids[site]
+
+    def _site_location(self, src_cell: "Cell", site):
+        """(section, x) of a source site on the local source cell."""
+        _, sec_id, pos = site
+        if sec_id is None:
+            return src_cell.soma, 0.5
+        return self._resolve_section(src_cell, sec_id, pos)
 
     def add_block(self, cfg: ContinuousConnectionConfig) -> int:
         src_filter = self._resolve_node_set(cfg.source)
@@ -462,28 +517,28 @@ class ContinuousConnectionManager(_PointerConnectionManager):
         n_added = 0
 
         local_node_ids, all_node_ids = self._local_and_instantiated_node_ids()
-        broadcasted_srcs = self._broadcasted_srcs
+        broadcasted = self._broadcasted_sites
 
         for src, tgt, idx, props in self._iter_edges(
             cfg.edge_population, src_filter, tgt_filter
         ):
-            # Under MPI each source cell exports its soma voltage once, on
-            # the rank where it lives.
+            site = self._source_site(src, props)
+            site_id = self._site_id(site, cfg)
+            # Each presynaptic site exports its voltage once, on the rank
+            # where its cell lives.
             if (
                 self._pc is not None
                 and src in local_node_ids
-                and src not in broadcasted_srcs
+                and site not in broadcasted
             ):
-                src_cell = local_node_ids[src]
-                with _section_in_stack(src_cell.soma):
-                    self._pc.source_var(
-                        src_cell.soma(0.5)._ref_v, self._broadcast_id(src, cfg)
-                    )
-                broadcasted_srcs.add(src)
+                sec, x = self._site_location(local_node_ids[src], site)
+                with _section_in_stack(sec):
+                    self._pc.source_var(sec(x)._ref_v, site_id)
+                broadcasted.add(site)
 
             if tgt not in local_node_ids or src not in all_node_ids:
                 continue
-            cond = float(props.get("conductance", 1.0)) * cfg.weight_factor
+            cond = float(props["conductance"]) * cfg.weight_factor
 
             cell = local_node_ids[tgt]
             section, x = self._resolve_target_section(cell, props)
@@ -494,20 +549,18 @@ class ContinuousConnectionManager(_PointerConnectionManager):
             if self._pc is not None and transfer_var is not None:
                 if hasattr(syn, "use_vgap"):
                     # Dual-mode mech: keep the serial POINTER bound (to
-                    # the source v when local, else the target's own v)
-                    # so it is never dangling.
-                    src_sec = (
-                        local_node_ids[src].soma
+                    # the source site when local, else the target's own
+                    # v) so it is never dangling.
+                    bind_sec, bind_x = (
+                        self._site_location(local_node_ids[src], site)
                         if src in local_node_ids
-                        else section
+                        else (section, x)
                     )
                     neuron.h.setpointer(
-                        src_sec(0.5)._ref_v, cfg.pointer_name, syn
+                        bind_sec(bind_x)._ref_v, cfg.pointer_name, syn
                     )
                 with _section_in_stack(section):
-                    self._target_var(
-                        syn, transfer_var, self._broadcast_id(src, cfg)
-                    )
+                    self._target_var(syn, transfer_var, site_id)
                 if getattr(syn, "use_vgap", 0):
                     syn.vgap = self._sim.circuit_access.config.v_init
             elif has_pointer:
@@ -517,8 +570,8 @@ class ContinuousConnectionManager(_PointerConnectionManager):
                         f"'{cfg.pointer_name}': NEURON transfers can only "
                         "write into RANGE variables under MPI."
                     )
-                src_section = local_node_ids[src].soma
-                neuron.h.setpointer(src_section(0.5)._ref_v, cfg.pointer_name, syn)
+                src_sec, src_x = self._site_location(local_node_ids[src], site)
+                neuron.h.setpointer(src_sec(src_x)._ref_v, cfg.pointer_name, syn)
             else:
                 raise AttributeError(
                     f"Mechanism '{cfg.mod}' has neither a POINTER named "
