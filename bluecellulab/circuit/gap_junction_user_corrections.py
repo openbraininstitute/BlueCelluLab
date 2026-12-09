@@ -28,7 +28,7 @@ simulation config:
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import neuron
 
@@ -93,13 +93,16 @@ def load_user_modifications(sim: "CircuitSimulation") -> tuple[dict[int, Any], d
     """
     settings = sim.circuit_access.config.beta_features()
     gjc = settings.get("gjc")
+    # As neurodamus (GapJunctionManager of gapjunction_target_population):
+    # only that population's cells and the gap junctions between them.
+    target_pop = settings.get("gapjunction_target_population")
 
     if settings.get("deterministic_stoch"):
         logger.info("Set deterministic = 1 for StochKv")
-        _deterministic_stoch(sim)
+        _deterministic_stoch(sim, target_pop)
 
     if settings.get("procedure_type") in {"validation_sim", "find_holding_current"}:
-        process_gap_conns = _update_conductance(gjc, sim)
+        process_gap_conns = _update_conductance(gjc, sim, target_pop)
         all_ranks_total = int(_mpi_sum(sim, process_gap_conns))
         logger.info("Set GJc = %s for %s gap synapses", gjc, all_ranks_total)
 
@@ -116,11 +119,12 @@ def load_user_modifications(sim: "CircuitSimulation") -> tuple[dict[int, Any], d
             rm_mechanisms = []
         if rm_mechanisms:
             logger.info("Remove channels type = %s", remove_channels)
-            _perform_remove_channels(sim, rm_mechanisms)
+            _perform_remove_channels(sim, rm_mechanisms, target_pop)
 
     if filename := settings.get("load_g_pas_file"):
         processed_cells = _update_gpas(
-            sim, filename, gjc, settings.get("correction_iteration_load", -1)
+            sim, filename, gjc, settings.get("correction_iteration_load", -1),
+            target_pop,
         )
         all_ranks_total = int(_mpi_sum(sim, processed_cells))
         logger.info(
@@ -133,7 +137,7 @@ def load_user_modifications(sim: "CircuitSimulation") -> tuple[dict[int, Any], d
             raise BluecellulabError(
                 "find_holding_current should not read manual_MEComboInfo_file"
             )
-        holding_ic_per_gid = _load_holding_ic(sim, filename, gjc=gjc)
+        holding_ic_per_gid = _load_holding_ic(sim, filename, gjc=gjc, target_pop=target_pop)
         all_ranks_total = int(_mpi_sum(sim, len(holding_ic_per_gid)))
         logger.info(
             "Load holding_ic from manual_MEComboInfoFile %s for %s cells",
@@ -143,7 +147,7 @@ def load_user_modifications(sim: "CircuitSimulation") -> tuple[dict[int, Any], d
 
     seclamp_per_gid: dict[int, Any] = {}
     if settings.get("procedure_type") == "find_holding_current":
-        seclamp_per_gid = _find_holding_current(sim, settings.get("vc_amp"))
+        seclamp_per_gid = _find_holding_current(sim, settings.get("vc_amp"), target_pop)
         all_ranks_total = int(_mpi_sum(sim, len(seclamp_per_gid)))
         logger.info(
             "Inject holding voltages from file %s for %s cells",
@@ -162,16 +166,45 @@ def _mpi_sum(sim: "CircuitSimulation", value):
     return value
 
 
-def _local_node_ids(sim: "CircuitSimulation") -> dict[int, Any]:
-    """SONATA node ids of locally instantiated cells -> Cell."""
-    return {cid.id: cell for cid, cell in sim.cells.items()}
+def _target_cells(sim: "CircuitSimulation", target_pop: Optional[str]) -> dict:
+    """Locally instantiated cells of ``target_pop`` (all cells if None)."""
+    return {cid: cell for cid, cell in sim.cells.items()
+            if target_pop is None or cid.population_name == target_pop}
 
 
-def _update_conductance(gjc, sim: "CircuitSimulation") -> int:
-    """Update gap junction connection conductance on local cells."""
+def _local_node_ids(sim: "CircuitSimulation",
+                    target_pop: Optional[str] = None) -> dict[int, Any]:
+    """SONATA node ids of locally instantiated ``target_pop`` cells -> Cell.
+
+    Node ids are only unique within one population, so files keyed by
+    ``a<node id>`` are resolved within the target population.
+    """
+    cells = _target_cells(sim, target_pop)
+    pops = {cid.population_name for cid in cells}
+    if len(pops) > 1:
+        raise BluecellulabError(
+            "Gap-junction user correction files are keyed by node id; set "
+            "beta_features['gapjunction_target_population'] to pick one of "
+            f"the instantiated populations {sorted(pops)}."
+        )
+    return {cid.id: cell for cid, cell in cells.items()}
+
+
+def _update_conductance(gjc, sim: "CircuitSimulation",
+                        target_pop: Optional[str] = None) -> int:
+    """Update gap junction conductance on local ``target_pop`` cells.
+
+    As neurodamus, only junctions whose source is in the same population
+    (the target population's own electrical connectivity) are changed.
+    """
     n_conn = 0
-    for cell in sim.cells.values():
-        for gj in getattr(cell, "gap_junctions", []):
+    for cell in _target_cells(sim, target_pop).values():
+        gjs = getattr(cell, "gap_junctions", [])
+        srcs = getattr(cell, "gap_junction_sources", None) or [None] * len(gjs)
+        for gj, src in zip(gjs, srcs):
+            if (target_pop is not None and src is not None
+                    and src.population_name != target_pop):
+                continue
             for name in ("g", "weight", "conductance"):
                 if hasattr(gj, name):
                     setattr(gj, name, gjc)
@@ -180,9 +213,10 @@ def _update_conductance(gjc, sim: "CircuitSimulation") -> int:
     return n_conn
 
 
-def _deterministic_stoch(sim: "CircuitSimulation") -> None:
+def _deterministic_stoch(sim: "CircuitSimulation",
+                         target_pop: Optional[str] = None) -> None:
     """Enable deterministic_StochKv in cells."""
-    for cell in sim.cells.values():
+    for cell in _target_cells(sim, target_pop).values():
         for sec in cell.cell.all:
             if "StochKv3" in dir(sec(0.5)):
                 sec.deterministic_StochKv3 = 1
@@ -192,16 +226,18 @@ def _deterministic_stoch(sim: "CircuitSimulation") -> None:
                 sec.deterministic_StochKv1 = 1
 
 
-def _perform_remove_channels(sim: "CircuitSimulation", mechanisms: list) -> None:
+def _perform_remove_channels(sim: "CircuitSimulation", mechanisms: list,
+                             target_pop: Optional[str] = None) -> None:
     """Remove certain mechanisms from the cells."""
-    for cell in sim.cells.values():
+    for cell in _target_cells(sim, target_pop).values():
         for sec in cell.cell.all:
             for mec in mechanisms:
                 if mec in dir(sec(0.5)):
                     sec.uninsert(mec)
 
 
-def _update_gpas(sim: "CircuitSimulation", filename, gjc, correction_iteration_load) -> int:
+def _update_gpas(sim: "CircuitSimulation", filename, gjc, correction_iteration_load,
+                 target_pop: Optional[str] = None) -> int:
     """Update the g_pas attribute of certain cells.
 
     Cell ids, segment names and new g_pas values are provided in the input
@@ -214,7 +250,7 @@ def _update_gpas(sim: "CircuitSimulation", filename, gjc, correction_iteration_l
         g_pas_file = h5py.File(filename, "r")
     except OSError as e:
         raise BluecellulabError(f"Error opening g_pas file {filename}") from e
-    local_cells = _local_node_ids(sim)
+    local_cells = _local_node_ids(sim, target_pop)
     if f"g_pas/{gjc}" not in g_pas_file:
         logger.warning("Data for g_pas/%s not found in %s", gjc, filename)
         return 0
@@ -238,7 +274,8 @@ def _update_gpas(sim: "CircuitSimulation", filename, gjc, correction_iteration_l
     return processed_cells
 
 
-def _load_holding_ic(sim: "CircuitSimulation", filename, gjc) -> dict[int, Any]:
+def _load_holding_ic(sim: "CircuitSimulation", filename, gjc,
+                     target_pop: Optional[str] = None) -> dict[int, Any]:
     """Add IClamps to certain cells for holding the membrane voltage.
 
     Cell ids and current amplitudes are provided in the input file
@@ -255,7 +292,7 @@ def _load_holding_ic(sim: "CircuitSimulation", filename, gjc) -> dict[int, Any]:
     if f"holding_per_gid/{gjc}" not in holding_per_gid:
         logger.warning("Data for holding_per_gid/%s not found in %s", gjc, holding_per_gid)
         return holding_ic_per_gid
-    local_cells = _local_node_ids(sim)
+    local_cells = _local_node_ids(sim, target_pop)
     for agid in holding_per_gid["holding_per_gid"][str(gjc)]:
         gid = int(agid[1:])
         if gid in local_cells:
@@ -270,7 +307,8 @@ def _load_holding_ic(sim: "CircuitSimulation", filename, gjc) -> dict[int, Any]:
     return holding_ic_per_gid
 
 
-def _find_holding_current(sim: "CircuitSimulation", filename) -> dict[int, Any]:
+def _find_holding_current(sim: "CircuitSimulation", filename,
+                          target_pop: Optional[str] = None) -> dict[int, Any]:
     """Add SEClamps to certain cells for holding the membrane voltage.
 
     Cell ids and voltage amplitudes are provided in the input file
@@ -286,7 +324,7 @@ def _find_holding_current(sim: "CircuitSimulation", filename) -> dict[int, Any]:
     logger.info("Inject voltage clamps without disabling holding current!")
 
     seclamp_per_gid: dict[int, Any] = {}
-    local_cells = _local_node_ids(sim)
+    local_cells = _local_node_ids(sim, target_pop)
     for agid in v_per_gid["v_per_gid"]:
         gid = int(agid[1:])
         if gid in local_cells:

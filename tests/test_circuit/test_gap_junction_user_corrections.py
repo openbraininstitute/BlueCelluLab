@@ -227,3 +227,33 @@ def test_corrections_gated_on_gapjunction_target_population():
         _fake_sim({**beta, "gapjunction_target_population": "pop"}, cells)
     )
     assert gj.g == pytest.approx(0.2)
+
+
+def test_corrections_scoped_to_target_population(tmp_path):
+    """As neurodamus: gjc touches only junctions between cells of
+    gapjunction_target_population, and per-node files resolve node ids
+    within that population (node ids repeat across populations)."""
+    own = SimpleNamespace(g=1.0)       # neuron 0 <- neuron 1
+    cross = SimpleNamespace(g=1.0)     # neuron 0 <- muscle 0
+    muscle_gj = SimpleNamespace(g=1.0)  # muscle 0 <- neuron 0
+    neuron0 = _cell_with_section("n0")
+    neuron0.gap_junctions = [own, cross]
+    neuron0.gap_junction_sources = [CellId("neurons", 1), CellId("muscles", 0)]
+    muscle0 = _cell_with_section("m0")
+    muscle0.gap_junctions = [muscle_gj]
+    muscle0.gap_junction_sources = [CellId("neurons", 0)]
+    cells = {CellId("neurons", 0): neuron0, CellId("muscles", 0): muscle0}
+
+    path = tmp_path / "holding.h5"
+    with h5py.File(path, "w") as f:
+        f["holding_per_gid/0.2/a0"] = 0.05
+    beta = {"gjc": 0.2, "procedure_type": "validation_sim",
+            "gapjunction_target_population": "neurons",
+            "manual_MEComboInfo_file": str(path)}
+    holding, _ = load_user_modifications(_fake_sim(beta, cells))
+
+    assert own.g == pytest.approx(0.2)
+    assert cross.g == 1.0 and muscle_gj.g == 1.0
+    # a0 is neuron 0, not muscle 0.
+    assert list(holding) == [0]
+    assert holding[0].get_segment().sec == neuron0.soma
