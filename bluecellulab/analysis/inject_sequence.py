@@ -116,7 +116,7 @@ def run_multirecordings_stimulus(
     if cvode:
         cvode = template_accepts_cvode(template_params.template_filepath)
 
-    simulation = Simulation(cell)
+    simulation = Simulation()
     simulation.run(stimulus.stimulus_time, cvode=cvode)
 
     # Retrieve simulation results
