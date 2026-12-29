@@ -381,9 +381,14 @@ class InjectableMixin:
         return rng
 
     def inject_current_clamp_signal(self, section, segx, tvec, svec):
-        """Inject any signal via current clamp."""
+        """Inject any signal via current clamp.
+
+        The clamp is on only from tvec[0] to tvec[-1]: before tvec[0],
+        Vector.play would otherwise hold the first value of svec.
+        """
         cs = neuron.h.IClamp(segx, sec=section)
-        cs.dur = tvec[-1]
+        cs.delay = tvec[0]
+        cs.dur = tvec[-1] - tvec[0]
         svec.play(cs._ref_amp, tvec, 1)
 
         self.persistent.append(cs)

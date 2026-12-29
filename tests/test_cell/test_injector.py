@@ -381,6 +381,26 @@ class TestInjector:
                                          37.56749684853171, 37.5325014544182, 36.35817300865007,
                                          35.39651829975447, 1000000000.0])
 
+    def test_delayed_ornstein_uhlenbeck_current(self):
+        """A delayed stimulus injects no current before its onset."""
+        RNGSettings.get_instance().set_seeds(base_seed=549821, mode="Random123")
+        stimulus = OrnsteinUhlenbeck(
+            target="single-cell", delay=5, duration=2,
+            tau=2.8, sigma=0.0042, mean=0.029, mode="current_clamp", dt=0.25, seed=1
+        )
+        time_vec, stim_vec = self.cell.add_ornstein_uhlenbeck(self.cell.soma, 0.5, stimulus)
+
+        clamp = next(obj for obj in self.cell.persistent if "IClamp" in obj.hname())
+        time, current = neuron.h.Vector(), neuron.h.Vector()
+        time.record(neuron.h._ref_t)
+        current.record(clamp._ref_i)
+        dt = 0.025
+        self.sim.run(10, cvode=False, dt=dt)
+
+        # NEURON evaluates the clamp in the middle of each time step
+        expected = np.interp(time.as_numpy() - dt / 2, time_vec, stim_vec, left=0.0, right=0.0)
+        assert current.as_numpy() == approx(expected)
+
     def test_inject_current_clamp_signal(self):
         """Unit test for inject_current_clamp_signal."""
         tvec = neuron.h.Vector(np.arange(10))
