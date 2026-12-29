@@ -44,6 +44,8 @@ Unreleased
 * Results change: native ``GluSynapse`` now seeds its RNG with ``post_gid + 1``
   (was ``post_gid``), matching neurodamus ``GluSynapseHelper``. Stochastic
   release of plastic synapses differs from previous BlueCelluLab versions.
+* Results change: Ornstein-Uhlenbeck current stimuli with a delay no longer
+  inject their mean current before the delay, as in Neurodamus.
 
 2.5.0
 -----
